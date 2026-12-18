@@ -1,5 +1,9 @@
 # llama.cpp
 
+<p align="center">
+  <img src="assets/logo.jpg" alt="llama.cpp" width="280">
+</p>
+
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
