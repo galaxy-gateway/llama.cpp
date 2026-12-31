@@ -2,7 +2,7 @@
 # Serve the uncensored Dory 2.0 4B to local apps and agents on an Apple Silicon Mac.
 # Usage: serve-dory.sh [-h]     Ctrl+C stops it. Prints how to set up a Galaxy Claw agent.
 # Env overrides: LLAMA_BIN, LLAMA_MODEL, LLAMA_HOST (127.0.0.1), LLAMA_PORT (8089),
-#   LLAMA_CTX (65536), DORY_LOOPS (2, from 1 to 4), DORY_THINK (off), DORY_SRC, DORY_KEY_FILE.
+#   LLAMA_CTX (65536), DORY_LOOPS (2, from 1 to 4), DORY_THINK (on), DORY_SRC, DORY_KEY_FILE.
 # Needs the build that chat-dory.sh makes on its first run.
 #
 # Agents send long prompts (12K-36K tokens for claw), hence the 64K context: about 5 GB in all.
@@ -18,7 +18,7 @@ esac
 BIN="${LLAMA_BIN:-${DORY_SRC:-$HOME/.local/share/llama.cpp-dory}/build/bin/llama-server}"
 MODEL="${LLAMA_MODEL:-$HOME/models/NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q4_K_M.gguf}"
 HOST="${LLAMA_HOST:-127.0.0.1}"; PORT="${LLAMA_PORT:-8089}"; CTX="${LLAMA_CTX:-65536}"
-LOOPS="${DORY_LOOPS:-2}"; THINK="${DORY_THINK:-off}"
+LOOPS="${DORY_LOOPS:-2}"; THINK="${DORY_THINK:-on}"
 KEY_FILE="${DORY_KEY_FILE:-$HOME/.config/llama.cpp/dory-api-key}"
 [[ "$LOOPS" =~ ^[1-4]$ && "$THINK" =~ ^(on|off)$ ]] || { echo "DORY_LOOPS is 1-4, DORY_THINK on or off" >&2; exit 2; }
 for f in "$BIN" "$MODEL"; do
