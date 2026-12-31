@@ -21,11 +21,12 @@ from safetensors.torch import save_file
 
 from conversion.base import LazyTorchTensor, gguf
 from conversion.deepseek import DeepseekV2Model
+from conversion.dory2 import Dory2Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
 from conversion.phi import PhiMoeModel
-from conversion.qwen import Qwen2MoeModel, Qwen3NextModel
+from conversion.qwen import Qwen2MoeModel, Qwen3NextModel, Qwen3_5TextModel
 from conversion.qwen4exp import Qwen4ExpTextModel
 
 
@@ -894,6 +895,87 @@ class TestInkling2PackedConversion(unittest.TestCase):
                     self.written_bytes(tensor, path / "tensor.bin")
 
 
+class TestDory2PerMatrixConversion(unittest.TestCase):
+    NVFP4 = "model.layers.0.mixer.q_proj.weight"
+    MXFP8 = "model.layers.0.mixer.out_proj.weight"
+    PLAIN = "model.layers.0.mixer.k_proj.weight"
+
+    def setUp(self):
+        self.formats = {self.NVFP4: "NVFP4", self.MXFP8: "MXFP8", self.PLAIN: "BF16"}
+        self.tensors = {
+            self.NVFP4: torch.arange(256, dtype=torch.uint8).reshape(4, 64),
+            self.NVFP4 + "_scale": torch.arange(1, 33).reshape(4, 8).to(torch.float8_e4m3fn),
+            self.NVFP4 + "_scale_2": torch.tensor(3e-4),
+            self.MXFP8: torch.arange(-256, 256).reshape(4, 128).to(torch.float8_e4m3fn),
+            self.MXFP8 + "_scale": torch.arange(120, 136, dtype=torch.uint8).reshape(4, 4),
+            self.PLAIN: torch.linspace(-1, 1, 512).reshape(4, 128).bfloat16(),
+        }
+
+    def convert(self, tensors, formats, ftype=gguf.LlamaFileType.MOSTLY_BF16, **kwargs):
+        hp = {"model_type": "dory2", "architectures": ["Dory2ForCausalLM"], "num_hidden_layers": 1,
+              "per_tensor_quantization": {"version": 1, "allocation": "quantization_allocation.json"}}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        (path / "quantization_allocation.json").write_text(json.dumps({"formats": formats}))
+        save_file(tensors, path / "model.safetensors")
+        model = Dory2Model(path, ftype, path / "out.gguf", hparams=hp, **kwargs)
+        model.prepare_tensors()
+        return model.gguf_writer.tensors[0]
+
+    def test_exact_conversion(self):
+        t = self.tensors
+        codes = torch.stack((t[self.NVFP4] & 15, t[self.NVFP4] >> 4), dim=-1).flatten(1)
+        e2m1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
+        qtype = gguf.GGMLQuantizationType
+        nv_scales = t[self.NVFP4 + "_scale"].float().repeat_interleave(16, -1)
+        mx_scales = torch.exp2(t[self.MXFP8 + "_scale"].float() - 127).repeat_interleave(32, -1)
+        expected = {
+            "blk.0.attn_q.weight": (qtype.NVFP4, e2m1[codes.long()] * nv_scales),
+            "blk.0.attn_q.scale": (qtype.F32, t[self.NVFP4 + "_scale_2"].reshape(1)),
+            "blk.0.ssm_out.weight": (qtype.BF16, t[self.MXFP8].float() * mx_scales),
+            "blk.0.attn_k.weight": (qtype.BF16, t[self.PLAIN].float()),
+        }
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                infos = self.convert(t, self.formats, eager=eager)
+                self.assertEqual(infos.keys(), expected.keys())
+                for name, (dtype, ref) in expected.items():
+                    info = infos[name]
+                    self.assertEqual(info.dtype, dtype, name)
+                    data = gguf.LazyNumpyTensor.to_eager(info.tensor)
+                    np.testing.assert_array_equal(gguf.dequantize(data, info.dtype), ref.numpy(), name)
+
+    def test_fp8_as_q8(self):
+        infos = self.convert(self.tensors, self.formats, fp8_as_q8=True)
+        self.assertEqual(infos["blk.0.ssm_out.weight"].dtype, gguf.GGMLQuantizationType.Q8_0)
+        self.assertEqual(infos["blk.0.attn_q.weight"].dtype, gguf.GGMLQuantizationType.NVFP4)
+        self.assertEqual(infos["blk.0.attn_k.weight"].dtype, gguf.GGMLQuantizationType.BF16)
+
+    def test_errors(self):
+        tensors, formats = self.tensors, self.formats
+        nv_scale = self.NVFP4 + "_scale"
+        mx_scale = self.MXFP8 + "_scale"
+        blocks = tensors[nv_scale].float()
+        # Zero weights would otherwise hide a reserved E8M0 exponent.
+        invalid_mx = {self.MXFP8: torch.zeros_like(tensors[self.MXFP8]), mx_scale: torch.full_like(tensors[mx_scale], 255)}
+        cases = (
+            ({}, formats, tensors | invalid_mx, "NaN E8M0"),
+            ({}, formats, tensors | {self.PLAIN: tensors[self.PLAIN].float()}, "BF16.*unexpected storage"),
+            ({}, formats, tensors | {nv_scale: (-blocks).to(torch.float8_e4m3fn)}, "nonnegative block scales"),
+            ({}, formats, tensors | {nv_scale: torch.full_like(blocks, float("nan")).to(torch.float8_e4m3fn)}, "finite nonnegative"),
+            ({}, formats, tensors | {self.NVFP4 + "_scale_2": torch.tensor(float("inf"))}, "invalid per-tensor scale"),
+            ({}, formats, {k: v for k, v in tensors.items() if k != mx_scale}, "missing its block scale"),
+            ({"ftype": gguf.LlamaFileType.MOSTLY_F16}, formats, tensors, "--outtype bf16"),
+            ({}, {k: v for k, v in formats.items() if k != self.PLAIN}, tensors, "does not match"),
+            ({}, formats | {self.PLAIN: "Q4"}, tensors, "Unsupported format"),
+            ({}, formats | {self.MXFP8: "NVFP4"}, tensors, "unexpected storage"),
+        )
+        for kwargs, case_formats, case_tensors, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.convert(case_tensors, case_formats, **kwargs)
+
+
 class TestInkling2TextNames(unittest.TestCase):
     """The checkpoint names (model.llm.*) and the transformers names (model.language_model.*) give the same GGUF tensors."""
 
@@ -1058,6 +1140,60 @@ class TestQwen4ExpPleScale(unittest.TestCase):
                 np.testing.assert_array_equal(data, values * 0.25)
                 with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
                     self.convert(scaled=False, **kwargs)
+
+
+class TestQwen35SharedInputMerge(unittest.TestCase):
+    """Weights that read the same input merge in pre-quantized checkpoints too, unless a half is quantized."""
+
+    QKV  = "blk.0.attn_qkv.weight"
+    GATE = "blk.0.attn_gate.weight"
+    QKV_GATE = "blk.0.attn_qkv_gate.weight"
+
+    def merge(self, qkv, gate, written=(), preserved=()):
+        hparams = {
+            "model_type": "qwen3_5_text",
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "num_hidden_layers": 4,
+            "full_attention_interval": 4,
+            "mtp_num_hidden_layers": 1,
+            "quantization_config": {"quant_method": "modelopt"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "config.json").write_text(json.dumps(hparams))
+            save_file({"unused": torch.zeros(1)}, str(path / "model.safetensors"))
+            model = Qwen3_5TextModel(path, gguf.LlamaFileType.GUESSED, path / "out.gguf", hparams=hparams)
+            # another tensor of the checkpoint stays FP8, as the Qwen4 n-gram table does
+            model._fp8_e4m3_preserved.update(preserved)
+            for name in written:
+                model.gguf_writer.add_tensor(name, np.zeros((1, 36), dtype=np.uint8), raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+            # the gate arrives first: the merged rows must still be [qkv | gate]
+            out = []
+            if gate is not None:
+                out += model._merge_shared_input(self.GATE, gate, 0)
+            out += model._merge_shared_input(self.QKV, qkv, 0)
+            return dict(out)
+
+    def test_plain_halves_merge(self):
+        qkv = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+        gate = torch.full((1, 3), -1.0, dtype=torch.bfloat16)
+        for preserved in ((), ("model.language_model.embed_tokens_per_layer.weight",)):
+            with self.subTest(preserved=preserved):
+                out = self.merge(qkv, gate, preserved=preserved)
+                self.assertEqual(set(out), {self.QKV_GATE})
+                torch.testing.assert_close(out[self.QKV_GATE], torch.cat([qkv, gate]))
+
+    def test_quantized_half_stays_separate(self):
+        qkv = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+        gate = torch.full((1, 3), -1.0, dtype=torch.bfloat16)
+        out = self.merge(qkv.to(torch.float8_e4m3fn), gate)
+        self.assertEqual(set(out), {self.QKV, self.GATE})
+        torch.testing.assert_close(out[self.GATE], gate)
+
+        # the other half was written before the tensor pass, as NVFP4 weights are
+        out = self.merge(qkv, None, written=(self.GATE,))
+        self.assertEqual(set(out), {self.QKV})
+        torch.testing.assert_close(out[self.QKV], qkv)
 
 
 if __name__ == "__main__":
