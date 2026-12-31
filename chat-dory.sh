@@ -16,6 +16,7 @@ HF=https://huggingface.co
 usage() { echo "usage: chat-dory.sh [official|uncensored] [loops 1-4] [on|off]" >&2; exit 2; }
 
 case "${1:-official}" in
+  -h|--help) sed -n '2,/^#$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
   official) FILE=Dory2.0-4B-Q4_K_M.gguf; REPO=niruai/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF ;;
   uncensored) FILE=NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q4_K_M.gguf
     REPO=javiermtinez/NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-GGUF ;;
