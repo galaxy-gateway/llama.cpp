@@ -43,6 +43,12 @@ To set up a Galaxy Claw agent on it, once, in another terminal:
     --set llm.workspace=~/.config/glxy-claw/profiles/default/agents/dory \\
     --set 'tools.allowed=["read_file","list_dir","code_search","write_file","edit_file","exec","web_search","web_fetch"]'
 
+  claw service restart     # only if the background service runs; interrupts its agents
+
+The desktop app does not read .env. Copy the key and paste it for dory in the app's Settings:
+
+  tr -d '\\n' < '$KEY_FILE' | pbcopy
+
 Then talk to it with: claw agent -i dory
 The first answer can take minutes, while the model reads the agent's long prompt.
 
